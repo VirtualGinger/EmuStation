@@ -364,6 +364,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Must be set before SDL_Init: lets the Start+Select menu combo be read while the emulator has focus.
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         curl_global_cleanup();
@@ -477,6 +480,13 @@ int main(int argc, char** argv) {
     bool isBackgroundPanelOpen = false;
     Uint64 lastFrameCounter = SDL_GetPerformanceCounter();
 
+    enum class PauseMenu { Closed, Options, ConfirmExit };
+    PauseMenu pauseMenu = PauseMenu::Closed;
+    bool shouldFocusPauseMenu = false;
+    bool wasGameRunning = false;
+    Uint32 menuComboStartTicks = 0;
+    std::vector<SDL_GameController*> controllers;
+
     Uint32 lastStatusCheck = SDL_GetTicks();
 
     while (running) {
@@ -486,25 +496,79 @@ int main(int argc, char** argv) {
             if (event.type == SDL_QUIT) {
                 running = false;
             }
-            if (event.type == SDL_KEYDOWN && event.key.keysym.sym == SDLK_ESCAPE) {
+            if (event.type == SDL_KEYDOWN &&
+                event.key.keysym.sym == SDLK_ESCAPE &&
+                !gameRunning) {
                 running = false;
-	    }
+            }
             if (event.type == SDL_KEYDOWN &&
                 event.key.keysym.sym == SDLK_F1 &&
                 !event.key.repeat) {
                 isBackgroundPanelOpen = !isBackgroundPanelOpen;
             }
+            if (event.type == SDL_CONTROLLERDEVICEADDED) {
+                if (SDL_GameController* controller = SDL_GameControllerOpen(event.cdevice.which)) {
+                    controllers.push_back(controller);
+                }
+            }
+            if (event.type == SDL_CONTROLLERDEVICEREMOVED) {
+                SDL_GameController* removed = SDL_GameControllerFromInstanceID(event.cdevice.which);
+                const auto match = std::find(controllers.begin(), controllers.end(), removed);
+                if (match != controllers.end()) {
+                    SDL_GameControllerClose(*match);
+                    controllers.erase(match);
+                }
+            }
         }
 
         const Uint32 currentTime = SDL_GetTicks();
+        bool hasGameListChanged = false;
         if (currentTime - lastStatusCheck >= 1500) {
-            if (refreshGames(status, games)) {
-                shouldFocusFirstCard = true;
-                focusedCard = -1;
-            }
-
+            hasGameListChanged = refreshGames(status, games);
             checkLaunchStatus(gameRunning);
             lastStatusCheck = currentTime;
+        }
+
+        const bool hasGameExited = wasGameRunning && !gameRunning;
+        wasGameRunning = gameRunning;
+        if (hasGameListChanged || hasGameExited) {
+            shouldFocusFirstCard = true;
+            focusedCard = -1;
+        }
+        if (hasGameExited) {
+            scrollTarget = 0.0f;
+            scrollPosition = 0.0f;
+            isBackgroundPanelOpen = false;
+            pauseMenu = PauseMenu::Closed;
+            SDL_ShowWindow(window);
+            SDL_RaiseWindow(window);
+        }
+
+        const bool isMenuComboHeld = std::any_of(
+            controllers.begin(),
+            controllers.end(),
+            [](SDL_GameController* controller) {
+                return SDL_GameControllerGetButton(controller, SDL_CONTROLLER_BUTTON_START) &&
+                       SDL_GameControllerGetButton(controller, SDL_CONTROLLER_BUTTON_BACK);
+            }
+        );
+        if (!isMenuComboHeld || !gameRunning || pauseMenu != PauseMenu::Closed) {
+            menuComboStartTicks = 0;
+        } else if (menuComboStartTicks == 0) {
+            menuComboStartTicks = currentTime;
+        } else if (currentTime - menuComboStartTicks >= 1000) {
+            apiRequest("/api/launch/pause", true);
+            SDL_ShowWindow(window);
+            SDL_RaiseWindow(window);
+            pauseMenu = PauseMenu::Options;
+            shouldFocusPauseMenu = true;
+            menuComboStartTicks = 0;
+        }
+
+        // Skip rendering while hidden so the emulator keeps the GPU.
+        if (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN) {
+            SDL_Delay(16);
+            continue;
         }
 
         ImGui_ImplOpenGL3_NewFrame();
@@ -746,13 +810,88 @@ int main(int argc, char** argv) {
             const float statusTop = screen.y - cardGap - lineHeight;
             if (gameRunning) {
                 ImGui::SetCursorPos(ImVec2(cardGap, statusTop - lineHeight * 1.5f));
-                ImGui::TextDisabled("Game is running. Press the controller Home button to return.");
+                ImGui::TextDisabled("Game is running. Hold Start+Select to open the menu.");
             }
             ImGui::SetCursorPos(ImVec2(cardGap, statusTop));
             ImGui::TextUnformatted(status.c_str());
         }
 
         ImGui::End();
+
+        if (pauseMenu != PauseMenu::Closed) {
+            ImGui::SetNextWindowPos(viewport->WorkPos);
+            ImGui::SetNextWindowSize(viewport->WorkSize);
+            ImGui::SetNextWindowBgAlpha(0.8f);
+            ImGui::SetNextWindowFocus();
+            ImGui::Begin(
+                "Pause Menu",
+                nullptr,
+                ImGuiWindowFlags_NoDecoration |
+                ImGuiWindowFlags_NoMove |
+                ImGuiWindowFlags_NoSavedSettings
+            );
+
+            const ImVec2 buttonSize(screen.x * 0.25f, ImGui::GetFrameHeight() * 1.5f);
+            const float buttonLeft = (screen.x - buttonSize.x) * 0.5f;
+            const float spacing = ImGui::GetStyle().ItemSpacing.y;
+            const bool isBackPressed =
+                ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
+                ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+            const char* heading = pauseMenu == PauseMenu::Options
+                ? "Options"
+                : "Are you sure you want to exit?";
+            const ImVec2 headingSize = ImGui::CalcTextSize(heading);
+            const float menuTop = (screen.y - headingSize.y - (buttonSize.y + spacing) * 2.0f) * 0.5f;
+
+            ImGui::SetCursorPos(ImVec2((screen.x - headingSize.x) * 0.5f, menuTop));
+            ImGui::TextUnformatted(heading);
+
+            bool shouldResume = false;
+            if (pauseMenu == PauseMenu::Options) {
+                ImGui::SetCursorPosX(buttonLeft);
+                if (shouldFocusPauseMenu) {
+                    ImGui::SetKeyboardFocusHere();
+                    shouldFocusPauseMenu = false;
+                }
+                shouldResume = ImGui::Button("Resume", buttonSize) || isBackPressed;
+
+                ImGui::SetCursorPosX(buttonLeft);
+                if (ImGui::Button("Exit Game", buttonSize)) {
+                    pauseMenu = PauseMenu::ConfirmExit;
+                    shouldFocusPauseMenu = true;
+                }
+            } else {
+                ImGui::SetCursorPosX(buttonLeft);
+                if (ImGui::Button("Yes", buttonSize)) {
+                    const ApiResponse response = apiRequest("/api/launch/stop", true);
+                    json data;
+                    std::string error;
+                    if (parseApiResponse(response, data, error)) {
+                        gameRunning = data.value("running", false);
+                    } else {
+                        status = "Exit failed: " + error;
+                    }
+                }
+
+                ImGui::SetCursorPosX(buttonLeft);
+                if (shouldFocusPauseMenu) {
+                    ImGui::SetKeyboardFocusHere();
+                    shouldFocusPauseMenu = false;
+                }
+                if (ImGui::Button("No", buttonSize) || isBackPressed) {
+                    pauseMenu = PauseMenu::Options;
+                    shouldFocusPauseMenu = true;
+                }
+            }
+
+            ImGui::End();
+
+            if (shouldResume) {
+                apiRequest("/api/launch/resume", true);
+                pauseMenu = PauseMenu::Closed;
+                SDL_HideWindow(window);
+            }
+        }
 
         if (isBackgroundPanelOpen &&
             draw_wave_background_panel(background.settings, &isBackgroundPanelOpen)) {
@@ -786,6 +925,10 @@ int main(int argc, char** argv) {
         if (game.cover != 0) {
             glDeleteTextures(1, &game.cover);
         }
+    }
+
+    for (SDL_GameController* controller : controllers) {
+        SDL_GameControllerClose(controller);
     }
 
     background.shutdown();

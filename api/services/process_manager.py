@@ -1,5 +1,9 @@
+import os
+import signal
 import subprocess
 import threading
+
+IS_WINDOWS = os.name == "nt"
 
 
 class ProcessManager:
@@ -19,7 +23,7 @@ class ProcessManager:
             if self.process is not None and self.process.poll() is None:
                 raise RuntimeError("An emulator is already running")
 
-            self.process = subprocess.Popen(command)
+            self.process = subprocess.Popen(command, start_new_session=True)
 
             return {
                 "running": True,
@@ -43,6 +47,22 @@ class ProcessManager:
                 "return_code": return_code
             }
 
+    def pause(self):
+        return {"paused": self._signal_group("SIGSTOP")}
+
+    def resume(self):
+        self._signal_group("SIGCONT")
+        return {"paused": False}
+
+    def _signal_group(self, signal_name):
+        # Signals are looked up by name because SIGSTOP/SIGCONT don't exist on Windows.
+        with self.lock:
+            if IS_WINDOWS or self.process is None or self.process.poll() is not None:
+                return False
+
+            os.killpg(self.process.pid, getattr(signal, signal_name))
+            return True
+
     def stop(self):
         with self.lock:
             if self.process is None or self.process.poll() is not None:
@@ -52,12 +72,20 @@ class ProcessManager:
                 }
 
             try:
-                self.process.terminate()
+                if IS_WINDOWS:
+                    self.process.terminate()
+                else:
+                    os.killpg(self.process.pid, signal.SIGTERM)
+                    # A paused (SIGSTOP'd) group won't act on SIGTERM until continued.
+                    os.killpg(self.process.pid, signal.SIGCONT)
 
                 try:
                     self.process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    self.process.kill()
+                    if IS_WINDOWS:
+                        self.process.kill()
+                    else:
+                        os.killpg(self.process.pid, signal.SIGKILL)
                     self.process.wait()
 
                 return {
