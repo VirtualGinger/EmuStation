@@ -1,11 +1,10 @@
-# Frontend Docs
-## Summary
+# Summary
 The frontend service is downloaded by the OS to launch an ImGUI launcher that acts as a console home screen that can do the following: 
 - Display and load differing games from differing titles using their respective emulator (PS3 Emulation main priority for MVP).
-- Allow for customizability of certain aspects of UI.
+- Allow for customizability of certain aspects of UI (Beyond MVP).
 - Hold differing accounts of users and save files for specified games (Beyond MVP).
 
-This is all possible via communication with our API service and rendering properly using our UI Tech Stack
+This is all possible via communication with our API service and rendering properly using our UI Tech Stack.
 
 ## Tech Stack
 - C++ 17 built via g++ (Language)

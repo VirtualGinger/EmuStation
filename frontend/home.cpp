@@ -21,8 +21,11 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <cstdlib>
 #include <algorithm>
+#include <fstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #define WINDOW_LENGTH 1280
@@ -30,7 +33,8 @@
 
 using json = nlohmann::json;
 
-const std::string API_URL = "http://127.0.0.1:8000";
+const char* DEFAULT_API_URL = "http://127.0.0.1:8000";
+static std::string apiUrl = DEFAULT_API_URL;
 
 struct ApiResponse {
     long statusCode = 0;
@@ -38,83 +42,6 @@ struct ApiResponse {
     std::string error;
     bool success = false;
 };
-
-static size_t WriteCallback(
-    void* contents,
-    size_t size,
-    size_t nmemb,
-    void* userData
-) {
-    const size_t totalSize = size * nmemb;
-    auto* output = static_cast<std::string*>(userData);
-    output->append(static_cast<char*>(contents), totalSize);
-    return totalSize;
-}
-
-static ApiResponse apiRequest(
-    const std::string& endpoint,
-    bool post = false
-) {
-    ApiResponse response;
-    CURL* curl = curl_easy_init();
-
-    if (!curl) {
-        response.error = "Could not initialize CURL.";
-        return response;
-    }
-
-    const std::string url = API_URL + endpoint;
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response.body);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 1500L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 5000L);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-
-    if (post) {
-        curl_easy_setopt(curl, CURLOPT_POST, 1L);
-    }
-
-    const CURLcode result = curl_easy_perform(curl);
-    if (result != CURLE_OK) {
-        response.error = curl_easy_strerror(result);
-    } else {
-        response.success = true;
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response.statusCode);
-    }
-
-    curl_easy_cleanup(curl);
-    return response;
-}
-
-static bool parseApiResponse(
-    const ApiResponse& response,
-    json& output,
-    std::string& error
-) {
-    if (!response.success) {
-        error = "API connection failed: " + response.error;
-        return false;
-    }
-
-    try {
-        output = json::parse(response.body);
-    } catch (const json::exception& exception) {
-        error = std::string("Invalid API response: ") + exception.what();
-        return false;
-    }
-
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-        if (output.contains("detail") && output["detail"].is_string()) {
-            error = output["detail"].get<std::string>();
-        } else {
-            error = "API returned HTTP " + std::to_string(response.statusCode);
-        }
-        return false;
-    }
-
-    return true;
-}
 
 struct Game {
     std::string id;
@@ -127,232 +54,17 @@ struct Game {
     int coverHeight = 0;
 };
 
-// The default ImGui font only has printable ASCII glyphs; anything else renders as '?'.
-static std::string stripUnsupportedGlyphs(const std::string& text) {
-    std::string printable;
-    for (const char character : text) {
-        if (character >= 0x20 && character <= 0x7E) {
-            printable += character;
-        }
-    }
-    return printable;
-}
-
-static std::string escapeUrlSegment(const std::string& text) {
-    CURL* curl = curl_easy_init();
-    if (!curl) {
-        return text;
-    }
-
-    char* escaped = curl_easy_escape(curl, text.c_str(), static_cast<int>(text.size()));
-    const std::string segment = escaped ? escaped : text;
-    curl_free(escaped);
-    curl_easy_cleanup(curl);
-    return segment;
-}
-
-static bool downloadCover(Game& game, std::string& error) {
-    const ApiResponse response = apiRequest(
-        "/api/cartridge/games/" + escapeUrlSegment(game.id) + "/cover"
-    );
-
-    if (!response.success) {
-        error = "Could not connect to the cover endpoint: " + response.error;
-        return false;
-    }
-
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-        error = "Cover endpoint returned HTTP " + std::to_string(response.statusCode);
-        return false;
-    }
-
-    if (response.body.empty()) {
-        error = "The cover image response was empty.";
-        return false;
-    }
-
-    SDL_RWops* rw = SDL_RWFromConstMem(
-        response.body.data(),
-        static_cast<int>(response.body.size())
-    );
-
-    if (!rw) {
-        error = std::string("Could not read cover image: ") + SDL_GetError();
-        return false;
-    }
-
-    SDL_Surface* loaded = IMG_Load_RW(rw, 1);
-    if (!loaded) {
-        error = std::string("Could not decode cover image: ") + IMG_GetError();
-        return false;
-    }
-
-    SDL_Surface* rgba = SDL_ConvertSurfaceFormat(loaded, SDL_PIXELFORMAT_RGBA32, 0);
-    SDL_FreeSurface(loaded);
-
-    if (!rgba) {
-        error = std::string("Could not convert cover image: ") + SDL_GetError();
-        return false;
-    }
-
-    GLuint newTexture = 0;
-    glGenTextures(1, &newTexture);
-    glBindTexture(GL_TEXTURE_2D, newTexture);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, rgba->pitch / 4);
-
-    glTexImage2D(
-        GL_TEXTURE_2D,
-        0,
-        GL_RGBA,
-        rgba->w,
-        rgba->h,
-        0,
-        GL_RGBA,
-        GL_UNSIGNED_BYTE,
-        rgba->pixels
-    );
-
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glBindTexture(GL_TEXTURE_2D, 0);
-
-    const GLenum glError = glGetError();
-    if (glError != GL_NO_ERROR) {
-        glDeleteTextures(1, &newTexture);
-        SDL_FreeSurface(rgba);
-        error = "OpenGL could not create the cover texture (error " +
-                std::to_string(glError) + ").";
-        return false;
-    }
-
-    game.cover = newTexture;
-    game.coverWidth = rgba->w;
-    game.coverHeight = rgba->h;
-    SDL_FreeSurface(rgba);
-    error.clear();
-    return true;
-}
-
-// Returns true when the set or order of games changed.
-static bool refreshGames(std::string& status, std::vector<Game>& games) {
-    const ApiResponse response = apiRequest("/api/cartridge/status");
-    json data;
-    std::string error;
-    std::vector<Game> detectedGames;
-
-    if (!parseApiResponse(response, data, error)) {
-        status = error;
-    } else {
-        if (data.contains("games") && data["games"].is_array()) {
-            for (const json& entry : data["games"]) {
-                if (!entry.is_object()) {
-                    continue;
-                }
-
-                Game game;
-                game.id = entry.value("id", std::string());
-                game.title = stripUnsupportedGlyphs(entry.value("title", std::string("Unknown Game")));
-                game.platform = stripUnsupportedGlyphs(entry.value("platform", std::string()));
-                game.titleId = stripUnsupportedGlyphs(entry.value("title_id", std::string()));
-                game.version = stripUnsupportedGlyphs(entry.value("version", std::string()));
-                detectedGames.push_back(std::move(game));
-            }
-        }
-
-        const std::string cartridgeStatus = data.value("status", std::string("unknown"));
-        if (cartridgeStatus == "ready") {
-            status = "";
-        } else if (cartridgeStatus == "invalid_cartridge") {
-            status = "The inserted USB does not contain a supported game.";
-        } else if (cartridgeStatus == "no_cartridge") {
-            status = "Insert a game USB drive to get started.";
-        } else {
-            status = "Cartridge status: " + cartridgeStatus;
-        }
-    }
-
-    for (Game& game : detectedGames) {
-        auto previous = std::find_if(games.begin(), games.end(), [&](const Game& known) {
-            return known.id == game.id;
-        });
-
-        if (previous != games.end()) {
-            game.cover = previous->cover;
-            game.coverWidth = previous->coverWidth;
-            game.coverHeight = previous->coverHeight;
-            previous->cover = 0;
-            continue;
-        }
-
-        std::string coverError;
-        if (!downloadCover(game, coverError)) {
-            std::fprintf(stderr, "Cover for %s unavailable: %s\n", game.id.c_str(), coverError.c_str());
-        }
-    }
-
-    for (const Game& removed : games) {
-        if (removed.cover != 0) {
-            glDeleteTextures(1, &removed.cover);
-        }
-    }
-
-    std::sort(detectedGames.begin(), detectedGames.end(), [](const Game& a, const Game& b) {
-        const int order = SDL_strcasecmp(a.title.c_str(), b.title.c_str());
-        return order != 0 ? order < 0 : a.id < b.id;
-    });
-
-    const bool hasChanged = !std::equal(
-        games.begin(), games.end(),
-        detectedGames.begin(), detectedGames.end(),
-        [](const Game& a, const Game& b) { return a.id == b.id; }
-    );
-
-    games = std::move(detectedGames);
-    return hasChanged;
-}
-
-static void drawBanner(ImDrawList* drawList, ImVec2 min, ImVec2 max, const char* text) {
-    drawList->AddRectFilled(min, max, IM_COL32(70, 76, 96, 220), 6.0f);
-    const ImVec2 textSize = ImGui::CalcTextSize(text);
-    drawList->AddText(
-        ImVec2((min.x + max.x - textSize.x) * 0.5f, (min.y + max.y - textSize.y) * 0.5f),
-        IM_COL32(230, 232, 240, 255),
-        text
-    );
-}
-
-static void launchGame(const std::string& gameId, std::string& status, bool& gameRunning) {
-    const ApiResponse response = apiRequest(
-        "/api/cartridge/launch/" + escapeUrlSegment(gameId),
-        true
-    );
-    json data;
-    std::string error;
-
-    if (!parseApiResponse(response, data, error)) {
-        status = "Launch failed: " + error;
-        return;
-    }
-
-    status = data.value("message", std::string("Launch request successful."));
-    if (data.contains("process") && data["process"].is_object()) {
-        gameRunning = data["process"].value("running", false);
-    }
-}
-
-static void checkLaunchStatus(bool& gameRunning) {
-    const ApiResponse response = apiRequest("/api/launch/status");
-    json data;
-    std::string error;
-
-    if (parseApiResponse(response, data, error)) {
-        gameRunning = data.value("running", false);
-    }
-}
+static void loadDotenv(const std::string& filepath);
+static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userData);
+static ApiResponse apiRequest(const std::string& endpoint, bool post = false);
+static bool parseApiResponse(const ApiResponse& response, json& output, std::string& error);
+static std::string stripUnsupportedGlyphs(const std::string& text);
+static std::string escapeUrlSegment(const std::string& text);
+static bool downloadCover(Game& game, std::string& error);
+static bool refreshGames(std::string& status, std::vector<Game>& games);
+static void drawBanner(ImDrawList* drawList, ImVec2 min, ImVec2 max, const char* text);
+static void launchGame(const std::string& gameId, std::string& status, bool& gameRunning);
+static void checkLaunchStatus(bool& gameRunning);
 
 int main(int argc, char** argv) {
     const bool windowed = (
@@ -371,6 +83,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         curl_global_cleanup();
         return 1;
+    }
+
+    std::string envPath = ".env";
+    if (char* basePath = SDL_GetBasePath()) {
+        envPath = std::string(basePath) + ".env";
+        SDL_free(basePath);
+    }
+    loadDotenv(envPath);
+
+    const char* envApiUrl = std::getenv("API_URL");
+    if (envApiUrl && *envApiUrl) {
+        apiUrl = envApiUrl;
     }
 
     const int imageFlags = IMG_INIT_PNG;
@@ -943,4 +667,347 @@ int main(int argc, char** argv) {
     curl_global_cleanup();
 
     return 0;
+}
+
+static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userData){
+    const size_t totalSize = size * nmemb;
+    auto* output = static_cast<std::string*>(userData);
+    output->append(static_cast<char*>(contents), totalSize);
+    return totalSize;
+}
+
+static std::string cleanValue(std::string_view text) {
+    const char* whitespace = " \t\r\n";
+    const size_t first = text.find_first_not_of(whitespace);
+    if (first == std::string_view::npos) {
+        return "";
+    }
+    text = text.substr(first, text.find_last_not_of(whitespace) - first + 1);
+
+    if (text.size() >= 2 && (text.front() == '"' || text.front() == '\'') && text.back() == text.front()) {
+        text = text.substr(1, text.size() - 2);
+    }
+    return std::string(text);
+}
+
+static void setEnvVar(const std::string& key, const std::string& value) {
+#ifdef _WIN32
+    if (!std::getenv(key.c_str())) {
+        _putenv_s(key.c_str(), value.c_str());
+    }
+#else
+    setenv(key.c_str(), value.c_str(), 0);
+#endif
+}
+
+static void loadDotenv(const std::string& filepath) {
+    std::ifstream file(filepath);
+    if (!file.is_open()) {
+        return;
+    }
+
+    std::string line;
+    while (std::getline(file, line)) {
+        const std::string_view sv(line);
+        const size_t first = sv.find_first_not_of(" \t\r\n");
+        if (first == std::string_view::npos || sv[first] == '#') {
+            continue;
+        }
+
+        const size_t eqPos = sv.find('=');
+        if (eqPos == std::string_view::npos) {
+            continue;
+        }
+
+        const std::string key = cleanValue(sv.substr(0, eqPos));
+        const std::string value = cleanValue(sv.substr(eqPos + 1));
+        if (!key.empty()) {
+            setEnvVar(key, value);
+        }
+    }
+}
+
+static ApiResponse apiRequest(const std::string& endpoint, bool post){
+    ApiResponse response;
+    CURL* curl = curl_easy_init();
+
+    if (!curl) {
+        response.error = "Could not initialize CURL.";
+        return response;
+    }
+
+    const std::string url = apiUrl + endpoint;
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response.body);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 1500L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 5000L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+
+    if (post) {
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    }
+
+    const CURLcode result = curl_easy_perform(curl);
+    if (result != CURLE_OK) {
+        response.error = curl_easy_strerror(result);
+    } else {
+        response.success = true;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response.statusCode);
+    }
+
+    curl_easy_cleanup(curl);
+    return response;
+}
+
+static bool parseApiResponse(const ApiResponse& response, json& output, std::string& error){
+    if (!response.success) {
+        error = "API connection failed: " + response.error;
+        return false;
+    }
+
+    try {
+        output = json::parse(response.body);
+    } catch (const json::exception& exception) {
+        error = std::string("Invalid API response: ") + exception.what();
+        return false;
+    }
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+        if (output.contains("detail") && output["detail"].is_string()) {
+            error = output["detail"].get<std::string>();
+        } else {
+            error = "API returned HTTP " + std::to_string(response.statusCode);
+        }
+        return false;
+    }
+
+    return true;
+}
+
+// The default ImGui font only has printable ASCII glyphs; anything else renders as '?'.
+static std::string stripUnsupportedGlyphs(const std::string& text){
+    std::string printable;
+    for (const char character : text) {
+        if (character >= 0x20 && character <= 0x7E) {
+            printable += character;
+        }
+    }
+    return printable;
+}
+
+static std::string escapeUrlSegment(const std::string& text){
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        return text;
+    }
+
+    char* escaped = curl_easy_escape(curl, text.c_str(), static_cast<int>(text.size()));
+    const std::string segment = escaped ? escaped : text;
+    curl_free(escaped);
+    curl_easy_cleanup(curl);
+    return segment;
+}
+
+static bool downloadCover(Game& game, std::string& error){
+    const ApiResponse response = apiRequest(
+        "/api/cartridge/games/" + escapeUrlSegment(game.id) + "/cover"
+    );
+
+    if (!response.success) {
+        error = "Could not connect to the cover endpoint: " + response.error;
+        return false;
+    }
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+        error = "Cover endpoint returned HTTP " + std::to_string(response.statusCode);
+        return false;
+    }
+
+    if (response.body.empty()) {
+        error = "The cover image response was empty.";
+        return false;
+    }
+
+    SDL_RWops* rw = SDL_RWFromConstMem(
+        response.body.data(),
+        static_cast<int>(response.body.size())
+    );
+
+    if (!rw) {
+        error = std::string("Could not read cover image: ") + SDL_GetError();
+        return false;
+    }
+
+    SDL_Surface* loaded = IMG_Load_RW(rw, 1);
+    if (!loaded) {
+        error = std::string("Could not decode cover image: ") + IMG_GetError();
+        return false;
+    }
+
+    SDL_Surface* rgba = SDL_ConvertSurfaceFormat(loaded, SDL_PIXELFORMAT_RGBA32, 0);
+    SDL_FreeSurface(loaded);
+
+    if (!rgba) {
+        error = std::string("Could not convert cover image: ") + SDL_GetError();
+        return false;
+    }
+
+    GLuint newTexture = 0;
+    glGenTextures(1, &newTexture);
+    glBindTexture(GL_TEXTURE_2D, newTexture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, rgba->pitch / 4);
+
+    glTexImage2D(
+        GL_TEXTURE_2D,
+        0,
+        GL_RGBA,
+        rgba->w,
+        rgba->h,
+        0,
+        GL_RGBA,
+        GL_UNSIGNED_BYTE,
+        rgba->pixels
+    );
+
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    const GLenum glError = glGetError();
+    if (glError != GL_NO_ERROR) {
+        glDeleteTextures(1, &newTexture);
+        SDL_FreeSurface(rgba);
+        error = "OpenGL could not create the cover texture (error " +
+                std::to_string(glError) + ").";
+        return false;
+    }
+
+    game.cover = newTexture;
+    game.coverWidth = rgba->w;
+    game.coverHeight = rgba->h;
+    SDL_FreeSurface(rgba);
+    error.clear();
+    return true;
+}
+
+// Returns true when the set or order of games changed.
+static bool refreshGames(std::string& status, std::vector<Game>& games) {
+    const ApiResponse response = apiRequest("/api/cartridge/status");
+    json data;
+    std::string error;
+    std::vector<Game> detectedGames;
+
+    if (!parseApiResponse(response, data, error)) {
+        status = error;
+    } else {
+        if (data.contains("games") && data["games"].is_array()) {
+            for (const json& entry : data["games"]) {
+                if (!entry.is_object()) {
+                    continue;
+                }
+
+                Game game;
+                game.id = entry.value("id", std::string());
+                game.title = stripUnsupportedGlyphs(entry.value("title", std::string("Unknown Game")));
+                game.platform = stripUnsupportedGlyphs(entry.value("platform", std::string()));
+                game.titleId = stripUnsupportedGlyphs(entry.value("title_id", std::string()));
+                game.version = stripUnsupportedGlyphs(entry.value("version", std::string()));
+                detectedGames.push_back(std::move(game));
+            }
+        }
+
+        const std::string cartridgeStatus = data.value("status", std::string("unknown"));
+        if (cartridgeStatus == "ready") {
+            status = "";
+        } else if (cartridgeStatus == "invalid_cartridge") {
+            status = "The inserted USB does not contain a supported game.";
+        } else if (cartridgeStatus == "no_cartridge") {
+            status = "Insert a game USB drive to get started.";
+        } else {
+            status = "Cartridge status: " + cartridgeStatus;
+        }
+    }
+
+    for (Game& game : detectedGames) {
+        auto previous = std::find_if(games.begin(), games.end(), [&](const Game& known) {
+            return known.id == game.id;
+        });
+
+        if (previous != games.end()) {
+            game.cover = previous->cover;
+            game.coverWidth = previous->coverWidth;
+            game.coverHeight = previous->coverHeight;
+            previous->cover = 0;
+            continue;
+        }
+
+        std::string coverError;
+        if (!downloadCover(game, coverError)) {
+            std::fprintf(stderr, "Cover for %s unavailable: %s\n", game.id.c_str(), coverError.c_str());
+        }
+    }
+
+    for (const Game& removed : games) {
+        if (removed.cover != 0) {
+            glDeleteTextures(1, &removed.cover);
+        }
+    }
+
+    std::sort(detectedGames.begin(), detectedGames.end(), [](const Game& a, const Game& b) {
+        const int order = SDL_strcasecmp(a.title.c_str(), b.title.c_str());
+        return order != 0 ? order < 0 : a.id < b.id;
+    });
+
+    const bool hasChanged = !std::equal(
+        games.begin(), games.end(),
+        detectedGames.begin(), detectedGames.end(),
+        [](const Game& a, const Game& b) { return a.id == b.id; }
+    );
+
+    games = std::move(detectedGames);
+    return hasChanged;
+}
+
+static void drawBanner(ImDrawList* drawList, ImVec2 min, ImVec2 max, const char* text) {
+    drawList->AddRectFilled(min, max, IM_COL32(70, 76, 96, 220), 6.0f);
+    const ImVec2 textSize = ImGui::CalcTextSize(text);
+    drawList->AddText(
+        ImVec2((min.x + max.x - textSize.x) * 0.5f, (min.y + max.y - textSize.y) * 0.5f),
+        IM_COL32(230, 232, 240, 255),
+        text
+    );
+}
+
+static void launchGame(const std::string& gameId, std::string& status, bool& gameRunning) {
+    const ApiResponse response = apiRequest(
+        "/api/cartridge/launch/" + escapeUrlSegment(gameId),
+        true
+    );
+    json data;
+    std::string error;
+
+    if (!parseApiResponse(response, data, error)) {
+        status = "Launch failed: " + error;
+        return;
+    }
+
+    status = data.value("message", std::string("Launch request successful."));
+    if (data.contains("process") && data["process"].is_object()) {
+        gameRunning = data["process"].value("running", false);
+    }
+}
+
+static void checkLaunchStatus(bool& gameRunning) {
+    const ApiResponse response = apiRequest("/api/launch/status");
+    json data;
+    std::string error;
+
+    if (parseApiResponse(response, data, error)) {
+        gameRunning = data.value("running", false);
+    }
 }

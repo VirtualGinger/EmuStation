@@ -58,8 +58,7 @@ static_assert(sizeof(LayerStd140) == 80, "Layer must match std140 layout");
 static_assert(sizeof(BackgroundParamsStd140) == 11 * 16 + MAX_WAVE_LAYERS * 80,
               "BackgroundParams must match std140 layout");
 
-// Phases are reduced in double precision so the shader never sees large time values,
-// which would make sin() jitter after the screen has been running for hours.
+// Phases are reduced in double precision so the shader never sees large time values.
 float wrap_phase(double radians) {
     return static_cast<float>(std::fmod(radians, TWO_PI));
 }
