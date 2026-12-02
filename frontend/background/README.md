@@ -1,16 +1,16 @@
 
 # Overview
-This folder holds all the background elements for specified background elements that are used in varying differing pages within our UI. Each with a description of how they work and function.
+This folder holds the background elements used by the pages of the EmuStation UI. Each section below describes how one background works.
 
 ## Animated Background (Home Page)
-The home screen draws a procedural wave background (`background/animated_background/`) entirely in a GLSL fragment shader (`background/animated_background/shaders/waves.frag.glsl`). It renders into an offscreen texture at `resolution_scale` × the window size, at no more than `target_fps`, and is upscaled to the window every frame. While animation is disabled, the scene is drawn once and then only copied.
+The home screen draws a procedural wave background entirely on the GPU. No images are used: every pixel is computed by one GLSL fragment shader (`animated_background/shaders/waves.frag.glsl`) from a small block of parameters that the CPU uploads each time the scene is redrawn.
 
-### Customizing
-- Logic for this will be extended next semester.
-
-### Adding a parameter
-Parameters will allow for customizability to be present for a user of EmuStation. These parameters will be necessary for the extension of customizability to come.
-1. Add the field to `WaveBackgroundSettings` / `WaveLayerSettings` (`wave_background.h`).
-2. Pack it into a free slot of `BackgroundParamsStd140` in `upload_params()` (`wave_background.cpp`), and mirror it in the `BackgroundParams` block of the shader.
-3. Add a widget in `wave_background_panel.cpp` and a key in `visit_settings()` (`wave_background_config.cpp`).
+### Files
+| File | Responsibility |
+| --- | --- |
+| `wave_background.h` / `.cpp` | `WaveBackground Class`: <ul><li>shader setup,</li> <li>offscreen target</li><li>frame pacing</li><li>parameter upload</li> <li>drawing</li></ul> Also defines `WaveBackgroundSettings` and `WaveLayerSettings` for customization. |
+| `shaders/waves.frag.glsl` | Fragment shader that draws the layers of the background. |
+| `gl_functions.h` / `.cpp` | `On Windows:` loads the OpenGL 3.x functions through SDL_GL_GetProcAddress. `On Linux`: it includes `<GLES3/gl3.h>` and `load_gl_functions()` |
+| `wave_background_config.h` / `.cpp` | Saves and loads the settings to `background.cfg`. |
+| `wave_background_panel.h` / `.cpp` | ImGui settings panel. |
 

@@ -102,3 +102,13 @@ def get_launch_status(request: Request):
 @router.post("/launch/stop")
 def stop_game(request: Request):
     return request.app.state.process_manager.stop()
+
+
+@router.post("/launch/pause")
+def pause_game(request: Request):
+    return request.app.state.process_manager.pause()
+
+
+@router.post("/launch/resume")
+def resume_game(request: Request):
+    return request.app.state.process_manager.resume()
