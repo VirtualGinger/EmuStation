@@ -114,12 +114,9 @@ class CartridgeManager:
 
                 try:
                     has_game = (
-                        (drive / "PS3_GAME" / "PARAM.SFO").is_file()
-                        or any(
-                            child.is_dir()
-                            and (child / "PS3_GAME" / "PARAM.SFO").is_file()
-                            for child in drive.iterdir()
-                        )
+                        sfo.is_file()
+                        and sfo.parent.name.upper() == "PS3_GAME"
+                        for sfo in drive.rglob("PARAM.SFO")
                     )
                 except OSError:
                     has_game = False

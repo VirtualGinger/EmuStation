@@ -1,57 +1,32 @@
-set -e
+#!/usr/bin/env bash
+set -Eeuo pipefail
 
-PROJECT_DIR="$HOME/EmuStation/EmuStation"
+PROJECT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 API_DIR="$PROJECT_DIR/api"
-USB_DEVICE="/dev/sda1"
-USB_MOUNT="/mnt/emustation-usb"
 
-echo "EmuStation Start"
-
-# Mount USB drive
-echo "[1/4] Checking USB drive"
-
-sudo mkdir -p "$USB_MOUNT"
-
-if ! mountpoint -q "$USB_MOUNT"; then
-    echo "Mounting USB..."
-    sudo mount -t ntfs3 "$USB_DEVICE" "$USB_MOUNT"
+printf 'EmuStation Start\n'
+printf '[1/4] Checking and mounting USB cartridge\n'
+if ! "$PROJECT_DIR/scripts/ensure_usb_mounted.sh"; then
+    echo "WARNING: No valid cartridge mounted; API will start without a cartridge."
 fi
 
-# Verify game directory
-echo "[2/4] Checking game"
-
-GAME_DIR="$USB_MOUNT/Metal Gear Solid - Peace Walker - HD Edition (Japan)"
-
-if [ ! -f "$GAME_DIR/PS3_GAME/PARAM.SFO" ]; then
-    echo "ERROR: game not found on the USB drive."
-    exit 1
-fi
-
-echo "found game"
-
-# Start API
-echo "[3/4] activate venv"
-
+printf '[2/4] Activating Python environment\n'
 cd "$API_DIR"
-
-if [ -d ".venv" ]; then
+if [[ -d .venv ]]; then
     source .venv/bin/activate
-elif [ -d "venv" ]; then
+elif [[ -d venv ]]; then
     source venv/bin/activate
 else
-    echo "ERROR: Python virtual environment not found."
+    echo "ERROR: Python virtual environment not found in $API_DIR" >&2
     exit 1
 fi
 
-# Check port
-if sudo ss -ltnp | grep -q ':8000 '; then
-    echo "ERROR: Port 8000 is already in use."
-    echo "Stop the existing API before continuing."
+printf '[3/4] Checking API port\n'
+if ss -ltn 2>/dev/null | grep -qE '127\.0\.0\.1:8000|0\.0\.0\.0:8000|\[::\]:8000'; then
+    echo "ERROR: Port 8000 is already in use. Stop the existing API first." >&2
     exit 1
 fi
 
-echo "[4/4] Start api"
-echo "API: http://127.0.0.1:8000"
-echo "Press Ctrl+C to stop."
-
+printf '[4/4] Starting API at http://127.0.0.1:8000\n'
+printf 'Press Ctrl+C to stop.\n'
 exec uvicorn main:app --host 127.0.0.1 --port 8000

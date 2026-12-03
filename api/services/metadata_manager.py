@@ -78,7 +78,7 @@ def _add_ps3_details(game, game_path, cartridge_path):
     except (OSError, ValueError, struct.error):
         sfo = {}
 
-    if sfo.get("TITLE"):
+    if sfo.get("TITLE") and sfo["TITLE"].strip().lower() != "install disc":
         game.setdefault("title", sfo["TITLE"])
 
     game.setdefault("title_id", sfo.get("TITLE_ID", ""))
@@ -125,37 +125,46 @@ def _read_manifest(metadata_file, cartridge_path):
     return cartridge_id, games
 
 
+
 def _detect_ps3_games(cartridge_path):
-    candidates = []
+    candidates = set()
 
-    if (cartridge_path / "PS3_GAME" / "PARAM.SFO").is_file():
-        candidates.append(cartridge_path)
-
-    for child in cartridge_path.iterdir():
-        if child.is_dir() and (child / "PS3_GAME" / "PARAM.SFO").is_file():
-            candidates.append(child)
+    # Recursively find PS3_GAME/PARAM.SFO files.
+    # This ignores PARAM.SFO files inside PKGDIR.
+    for sfo_path in cartridge_path.rglob("PARAM.SFO"):
+        if (
+            sfo_path.is_file()
+            and sfo_path.parent.name.upper() == "PS3_GAME"
+        ):
+            game_path = sfo_path.parent.parent
+            candidates.add(game_path.resolve())
 
     if not candidates:
-        raise FileNotFoundError("No PS3 game found")
+        raise FileNotFoundError("No PS3 games found")
 
     games = []
 
-    for game_path in candidates:
+    for game_path in sorted(candidates, key=lambda p: str(p).lower()):
         folder_name = game_path.name
-        game_id = re.sub(r"[^a-z0-9]+", "-", folder_name.lower()).strip("-")
+        game_id = re.sub(
+            r"[^a-z0-9]+",
+            "-",
+            folder_name.lower()
+        ).strip("-")
 
         game = {
             "id": game_id or "ps3-game",
             "platform": "PS3",
-            "file": str(game_path.relative_to(cartridge_path)) or ".",
+            "file": str(game_path.relative_to(cartridge_path)),
             "cover": None,
         }
 
         _add_ps3_details(game, game_path, cartridge_path)
-        game.setdefault("title", folder_name or "PS3 Game")
+        game["title"] = folder_name or "PS3 Game"
         games.append(game)
 
     return games
+
 
 
 def read_metadata(cartridge_path: Path):

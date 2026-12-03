@@ -210,6 +210,33 @@ int main(int argc, char** argv) {
     bool wasGameRunning = false;
     Uint32 menuComboStartTicks = 0;
     std::vector<SDL_GameController*> controllers;
+    bool leftStickLeftHeld = false;
+    bool leftStickRightHeld = false;
+
+    // Move the highlighted game independently of ImGui's optional gamepad navigation.
+    auto moveGameSelection = [&](int direction) {
+        if (games.empty()) {
+            focusedCard = -1;
+            return;
+        }
+        if (focusedCard < 0) {
+            focusedCard = 0;
+        } else {
+            focusedCard = std::clamp(
+                focusedCard + direction, 0, static_cast<int>(games.size()) - 1
+            );
+        }
+    };
+
+    // Open controllers that were already connected before EmuStation started.
+    for (int deviceIndex = 0; deviceIndex < SDL_NumJoysticks(); ++deviceIndex) {
+        if (SDL_IsGameController(deviceIndex)) {
+            if (SDL_GameController* controller = SDL_GameControllerOpen(deviceIndex)) {
+                controllers.push_back(controller);
+                std::printf("Controller connected: %s\n", SDL_GameControllerName(controller));
+            }
+        }
+    }
 
     Uint32 lastStatusCheck = SDL_GetTicks();
 
@@ -231,16 +258,75 @@ int main(int argc, char** argv) {
                 isBackgroundPanelOpen = !isBackgroundPanelOpen;
             }
             if (event.type == SDL_CONTROLLERDEVICEADDED) {
-                if (SDL_GameController* controller = SDL_GameControllerOpen(event.cdevice.which)) {
-                    controllers.push_back(controller);
+                if (SDL_IsGameController(event.cdevice.which)) {
+                    if (SDL_GameController* controller = SDL_GameControllerOpen(event.cdevice.which)) {
+                        const SDL_JoystickID newId = SDL_JoystickInstanceID(
+                            SDL_GameControllerGetJoystick(controller)
+                        );
+                        const bool alreadyOpen = std::any_of(
+                            controllers.begin(), controllers.end(),
+                            [newId](SDL_GameController* existing) {
+                                return SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(existing)) == newId;
+                            }
+                        );
+                        if (alreadyOpen) {
+                            SDL_GameControllerClose(controller);
+                        } else {
+                            controllers.push_back(controller);
+                            std::printf("Controller connected: %s\n", SDL_GameControllerName(controller));
+                        }
+                    }
                 }
             }
+            // Explicit game-card controls: D-pad moves, A launches.
+            if (event.type == SDL_CONTROLLERBUTTONDOWN &&
+                !gameRunning && pauseMenu == PauseMenu::Closed && !games.empty()) {
+                if (event.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_LEFT) {
+                    moveGameSelection(-1);
+                } else if (event.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) {
+                    moveGameSelection(1);
+                } else if (event.cbutton.button == SDL_CONTROLLER_BUTTON_A) {
+                    if (focusedCard < 0) focusedCard = 0;
+                    if (focusedCard < static_cast<int>(games.size())) {
+                        launchGame(games[focusedCard].id, status, gameRunning);
+                        if (gameRunning) SDL_HideWindow(window);
+                    }
+                }
+            }
+
+            // Left-stick navigation, with a dead zone and one move per deflection.
+            if (event.type == SDL_CONTROLLERAXISMOTION &&
+                event.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX) {
+                constexpr Sint16 threshold = 16000;
+                constexpr Sint16 releaseThreshold = 8000;
+                if (event.caxis.value < -threshold) {
+                    if (!leftStickLeftHeld && !gameRunning &&
+                        pauseMenu == PauseMenu::Closed) moveGameSelection(-1);
+                    leftStickLeftHeld = true;
+                    leftStickRightHeld = false;
+                } else if (event.caxis.value > threshold) {
+                    if (!leftStickRightHeld && !gameRunning &&
+                        pauseMenu == PauseMenu::Closed) moveGameSelection(1);
+                    leftStickRightHeld = true;
+                    leftStickLeftHeld = false;
+                } else if (event.caxis.value > -releaseThreshold &&
+                           event.caxis.value < releaseThreshold) {
+                    leftStickLeftHeld = false;
+                    leftStickRightHeld = false;
+                }
+            }
+
             if (event.type == SDL_CONTROLLERDEVICEREMOVED) {
-                SDL_GameController* removed = SDL_GameControllerFromInstanceID(event.cdevice.which);
-                const auto match = std::find(controllers.begin(), controllers.end(), removed);
+                const auto match = std::find_if(
+                    controllers.begin(), controllers.end(),
+                    [removedId = event.cdevice.which](SDL_GameController* controller) {
+                        return SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(controller)) == removedId;
+                    }
+                );
                 if (match != controllers.end()) {
                     SDL_GameControllerClose(*match);
                     controllers.erase(match);
+                    std::printf("Controller disconnected.\n");
                 }
             }
         }
@@ -257,7 +343,7 @@ int main(int argc, char** argv) {
         wasGameRunning = gameRunning;
         if (hasGameListChanged || hasGameExited) {
             shouldFocusFirstCard = true;
-            focusedCard = -1;
+            focusedCard = games.empty() ? -1 : 0;
         }
         if (hasGameExited) {
             scrollTarget = 0.0f;
@@ -373,11 +459,16 @@ int main(int argc, char** argv) {
             ImGui::PopTextWrapPos();
         } else {
             const float cardStep = cardWidth + cardGap;
+            if (focusedCard < 0 && !games.empty()) focusedCard = 0;
             const int gameCount = static_cast<int>(games.size());
             const float rowWidth = gameCount * cardStep - cardGap;
             const float visibleWidth = std::min(gameCount, visibleCardCount) * cardStep - cardGap;
             const float rowPadding = (screen.x - visibleWidth) * 0.5f;
             const float maxScroll = std::max(0, gameCount - visibleCardCount) * cardStep;
+            if (focusedCard >= 0) {
+                scrollTarget =
+                    (static_cast<float>(focusedCard) - (visibleCardCount - 1) / 2.0f) * cardStep;
+            }
             const float* accent = background.settings.accentPrimary;
             const ImU32 highlightBorder = ImGui::ColorConvertFloat4ToU32(
                 ImVec4(accent[0], accent[1], accent[2], 1.0f)
@@ -428,16 +519,16 @@ int main(int argc, char** argv) {
                 ImGui::PopID();
 
                 if (isPressed && !(ImGui::IsMouseReleased(ImGuiMouseButton_Left) && wasSwipe)) {
-                    launchGame(game.id, status, gameRunning);
-                }
-
-                if (ImGui::IsItemFocused() && focusedCard != static_cast<int>(index)) {
                     focusedCard = static_cast<int>(index);
-                    // Keeps the focused card in the middle slot; the clamp below pins the row ends.
-                    scrollTarget = (static_cast<float>(index) - (visibleCardCount - 1) / 2) * cardStep;
+                    launchGame(game.id, status, gameRunning);
+                    if (gameRunning) {
+                        // Let RPCS3 own the display while the frontend keeps polling controller events.
+                        SDL_HideWindow(window);
+                    }
                 }
 
-                const bool isHighlighted = ImGui::IsItemFocused() || ImGui::IsItemHovered();
+                const bool isHighlighted =
+                    focusedCard == static_cast<int>(index) || ImGui::IsItemHovered();
                 const ImVec2 cardMin = ImGui::GetItemRectMin();
                 const ImVec2 cardMax = ImGui::GetItemRectMax();
                 drawList->AddRectFilled(cardMin, cardMax, cardFill, cardRounding);
@@ -741,7 +832,7 @@ static ApiResponse apiRequest(const std::string& endpoint, bool post){
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response.body);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 1500L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 5000L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 15000L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 
     if (post) {

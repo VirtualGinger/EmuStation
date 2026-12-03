@@ -71,4 +71,9 @@ class EmulatorManager:
                 argument.replace("{game_path}", game_path)
             )
 
+        # Launch PS3 games directly into their game window. This prevents the
+        # RPCS3 desktop game library from appearing in the player's flow.
+        if platform == "PS3" and "--no-gui" not in command[1:]:
+            command.insert(1, "--no-gui")
+
         return command

@@ -1,5 +1,5 @@
 CXX ?= g++
-TARGET := frontend
+TARGET := frontend.bin
 IMGUI := imgui
 IMGUI_REF := v1.91.5
 
@@ -27,16 +27,16 @@ build/linux/%.o: %.cpp | $(IMGUI)/imgui.h
 
 $(IMGUI_SRC): | $(IMGUI)/imgui.h ;
 
-# Grab ImGUI if it isn't here yet
 $(IMGUI)/imgui.h:
 	git clone --depth 1 --branch $(IMGUI_REF) https://github.com/ocornut/imgui.git $(IMGUI)
 
 run: $(TARGET)
-	./$(TARGET) --windowed
+	./frontend --windowed
 
 clean:
 	rm -rf build/linux $(TARGET)
 
+# Keep the ImGui checkout unless a full dependency reset is intended.
 distclean: clean
 	rm -rf $(IMGUI)
 
